@@ -1,804 +1,691 @@
-#this script is dedicated to the public domain under CC0 (https://creativecommons.org/publicdomain/zero/1.0/)
-#do whatever you want with it! -Bram
+# EasyBake for Blender 4.5+
+# Original idea: Bram Eulaers (CC0)
+# This version refactored and extended for Blender 4.5
+# - Modular structure
+# - Metalness bake (via Emit trick)
+# - Position map bake
+# - "One-click" multi-pass baking
 
 bl_info = {
-    "name": "EasyBake",
+    "name": "EasyBake (4.5 Refactor)",
+    "author": "Bram Eulaers, refactor by Jake Boulton",
+    "version": (2, 0, 1),
+    "blender": (4, 5, 0),
+    "location": "3D View > N-panel > EasyBake",
+    "description": "Simple one-click texture baking for hi→low workflows",
     "category": "3D View",
-    "blender": (2, 80, 0),
-    "author": "Bram Eulaers",
-    "description": "Simple texture baking UI for fast iteration. Can be found in the 3D View Sidebar under 'bake'."
-    }
+}
 
 import bpy
 import os
-import bmesh
-from bpy.props import EnumProperty, BoolProperty, StringProperty, FloatProperty, IntProperty
+from bpy.props import (
+    PointerProperty,
+    BoolProperty,
+    StringProperty,
+    IntProperty,
+    FloatProperty,
+)
+from bpy.types import PropertyGroup, Operator, Panel
 
 
+# ------------------------------------------------------------------------
+# Utility helpers
+# ------------------------------------------------------------------------
 
-def unhide(objectType):
-    if objectType is None:
-        for o in objectType.objects:
-            o.hide_viewport = False
+
+def _ensure_directory(path: str) -> bool:
+    """Return True if folder exists or can be created."""
+    if not path:
+        return False
+    norm = bpy.path.abspath(path)
+    try:
+        os.makedirs(norm, exist_ok=True)
+    except OSError:
+        return False
+    return os.access(norm, os.W_OK)
+
+
+def _set_active_and_selection(low_obj, high_obj=None):
+    """Make low the active object and select relevant objects for baking."""
+    view_layer = bpy.context.view_layer
+    # Clear selection
+    for obj in view_layer.objects:
+        obj.select_set(False)
+
+    # Select lowpoly target
+    if low_obj is None:
+        return
+
+    low_obj.select_set(True)
+    view_layer.objects.active = low_obj
+
+    # Select highpoly source(s)
+    if high_obj is not None:
+        high_obj.select_set(True)
+
+
+def _get_materials_from_object(obj):
+    """Return a set of materials used by the object."""
+    mats = set()
+    if not obj:
+        return mats
+    for slot in obj.material_slots:
+        if slot.material and slot.material.use_nodes:
+            mats.add(slot.material)
+    return mats
+
+
+def _create_bake_image(name, width, height):
+    img = bpy.data.images.new(name=name, width=width, height=height)
+    img.colorspace_settings.name = "Non-Color"
+    return img
+
+
+def _add_bake_nodes(low_obj, bake_image):
+    """
+    Add one Image Texture node pointing to bake_image
+    to each material used on low_obj.
+
+    Returns dict {material: image_node} for later cleanup.
+    """
+    mat_nodes = {}
+    if not low_obj:
+        return mat_nodes
+
+    for mat in _get_materials_from_object(low_obj):
+        nodes = mat.node_tree.nodes
+        tex = nodes.new("ShaderNodeTexImage")
+        tex.image = bake_image
+        tex.select = True
+        nodes.active = tex
+        mat_nodes[mat] = tex
+    return mat_nodes
+
+
+def _remove_bake_nodes(mat_nodes):
+    """Remove the bake image nodes we added."""
+    for mat, node in mat_nodes.items():
+        if mat and mat.node_tree and node in mat.node_tree.nodes:
+            mat.node_tree.nodes.remove(node)
+
+
+def _set_cycles_bake_settings(
+    settings, scene, use_selected_to_active, use_cage, cage_obj
+):
+    """Configure Cycles bake settings from EasyBakeSettings."""
+    bake = scene.render.bake
+
+    bake.margin = settings.margin
+    bake.use_clear = True
+    bake.use_selected_to_active = use_selected_to_active
+
+    # Normal map is tangent space by default; others ignore this.
+    bake.normal_space = "TANGENT"
+
+    # Cage options
+    bake.use_cage = False
+    bake.cage_extrusion = settings.cage_extrusion
+
+    if use_cage and cage_obj is not None:
+        bake.use_cage = True
+        bake.cage_object = cage_obj.name
     else:
-        objectType.hide_viewport = False
+        bake.cage_object = ""
 
-def hide(objectType):
-    if objectType is None:
-        for o in objectType.objects:
-            o.hide_viewport = True
+
+def _save_bake_image(bake_image, settings, suffix: str):
+    """Save current bake image to disk with given suffix."""
+    folder = bpy.path.abspath(settings.folder)
+    prefix = settings.prefix or ""
+    filename = f"{prefix}{suffix}.png"
+    filepath = os.path.join(folder, filename)
+
+    bake_image.filepath_raw = filepath
+    bake_image.file_format = "PNG"
+    bake_image.save()
+
+
+def _bake_pass(
+    pass_type: str, samples: int, settings, low_obj, high_obj, bake_image, suffix: str
+):
+    """Generic bake pass: assumes bake nodes are set up and Cycles is active."""
+    scene = bpy.context.scene
+    scene.cycles.samples = max(1, samples)
+
+    use_selected_to_active = high_obj is not None
+    _set_cycles_bake_settings(
+        settings, scene, use_selected_to_active, settings.use_cage, settings.cage_obj
+    )
+
+    _set_active_and_selection(low_obj, high_obj if use_selected_to_active else None)
+
+    bpy.ops.object.bake(
+        type=pass_type,
+        target="IMAGE_TEXTURES",
+        use_clear=True,
+    )
+
+    _save_bake_image(bake_image, settings, suffix)
+
+
+# ------------------------------------------------------------------------
+# Metalness bake (via Emission trick)
+# ------------------------------------------------------------------------
+
+
+class _MetalBakeContext:
+    """Helper to track temporary materials for metallic baking."""
+
+    def __init__(self):
+        # {obj: [(slot_index, original_mat, temp_mat)]}
+        self.per_object_slots = {}
+
+
+def _make_metallic_temp_material(orig_mat):
+    """
+    Duplicate a material and rewire it so that whatever drives Principled Metallic
+    is emitted as pure Emission (for EMIT baking).
+    """
+    mat = orig_mat.copy()
+    mat.name = orig_mat.name + "_EB_METAL_TEMP"
+    nt = mat.node_tree
+    nodes = nt.nodes
+    links = nt.links
+
+    principled = None
+    out_node = None
+
+    for n in nodes:
+        if n.type == "BSDF_PRINCIPLED" and principled is None:
+            principled = n
+        if n.type == "OUTPUT_MATERIAL" and getattr(n, "is_active_output", True):
+            out_node = n
+
+    if principled is None or out_node is None:
+        # No principled / no output; nothing smart we can do
+        return mat
+
+    # Create emission node
+    emit = nodes.new("ShaderNodeEmission")
+
+    metallic_input = principled.inputs.get("Metallic")
+    if metallic_input is not None:
+        # If something is connected to Metallic, route that into Emission Color
+        if metallic_input.is_linked:
+            for link in metallic_input.links:
+                links.new(link.from_socket, emit.inputs["Color"])
+        else:
+            # Constant metallic value
+            val = metallic_input.default_value
+            emit.inputs["Color"].default_value = (val, val, val, 1.0)
     else:
-        objectType.hide_viewport = True
+        emit.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
+
+    # Disconnect existing Surface links
+    surf_input = out_node.inputs.get("Surface")
+    if surf_input is not None:
+        for link in list(surf_input.links):
+            links.remove(link)
+
+        links.new(emit.outputs["Emission"], surf_input)
+
+    return mat
 
 
-class EasyBakeUIPanel(bpy.types.Panel):
-    """EasyBakeUIPanel Panel"""
+def _prepare_metallic_materials(low_obj) -> _MetalBakeContext:
+    """
+    For each material slot on low_obj, create a metallic temp material
+    and assign it. Returns context for later restoration.
+    """
+    ctx = _MetalBakeContext()
+    if not low_obj:
+        return ctx
+
+    slots_info = []
+    for i, slot in enumerate(low_obj.material_slots):
+        if slot.material is None:
+            continue
+        orig = slot.material
+        temp = _make_metallic_temp_material(orig)
+        slot.material = temp
+        slots_info.append((i, orig, temp))
+
+    ctx.per_object_slots[low_obj] = slots_info
+    return ctx
+
+
+def _restore_metallic_materials(ctx: _MetalBakeContext):
+    """Restore original materials and remove temp ones."""
+    for obj, slots_info in ctx.per_object_slots.items():
+        for slot_index, orig_mat, temp_mat in slots_info:
+            if obj and 0 <= slot_index < len(obj.material_slots):
+                obj.material_slots[slot_index].material = orig_mat
+            # Remove temp material from bpy.data (if not used elsewhere)
+            if temp_mat and temp_mat.users == 0:
+                bpy.data.materials.remove(temp_mat, do_unlink=True)
+
+
+def _bake_metallic(settings, low_obj, high_obj, bake_image):
+    """
+    Do metallic bake as EMIT using temporary emission-only materials.
+    """
+    # Prepare temp materials
+    ctx = _prepare_metallic_materials(low_obj)
+
+    try:
+        _bake_pass(
+            "EMIT",
+            settings.samples_metallic,
+            settings,
+            low_obj,
+            high_obj,
+            bake_image,
+            settings.suffix_metallic,
+        )
+    finally:
+        _restore_metallic_materials(ctx)
+
+
+# ------------------------------------------------------------------------
+# Properties
+# ------------------------------------------------------------------------
+
+
+class EasyBakeSettings(PropertyGroup):
+    # Core objects
+    low_obj: PointerProperty(
+        name="Lowpoly",
+        type=bpy.types.Object,
+        description="Lowpoly target object (receives baked textures)",
+    )
+    high_obj: PointerProperty(
+        name="Highpoly",
+        type=bpy.types.Object,
+        description="Highpoly source object (optional for selected-to-active baking)",
+    )
+    use_selected_to_active: BoolProperty(
+        name="Use Selected to Active",
+        description="Bake from highpoly to lowpoly using Selected to Active",
+        default=True,
+    )
+
+    # Cage options
+    use_cage: BoolProperty(
+        name="Use Cage",
+        description="Use custom cage object for baking",
+        default=False,
+    )
+    cage_obj: PointerProperty(
+        name="Cage",
+        type=bpy.types.Object,
+        description="Cage object to use for Selected to Active baking",
+    )
+    cage_extrusion: FloatProperty(
+        name="Cage Extrusion",
+        description="Inflate lowpoly when not using cage object",
+        default=0.1,
+        min=0.0,
+        soft_max=10.0,
+    )
+
+    # Output
+    folder: StringProperty(
+        name="Folder",
+        description="Folder to save baked textures",
+        subtype="DIR_PATH",
+        default="//",
+    )
+    prefix: StringProperty(
+        name="Prefix",
+        description="Filename prefix for baked textures",
+        default="EB_",
+    )
+
+    width: IntProperty(
+        name="Width",
+        default=2048,
+        min=1,
+    )
+    height: IntProperty(
+        name="Height",
+        default=2048,
+        min=1,
+    )
+    margin: IntProperty(
+        name="Margin",
+        default=4,
+        min=0,
+        soft_max=32,
+    )
+
+    # Pass toggles & settings
+
+    # Normal
+    bake_normal: BoolProperty(name="Normal", default=True)
+    suffix_normal: StringProperty(name="Normal Suffix", default="_N")
+    samples_normal: IntProperty(name="Normal Samples", default=64, min=1)
+
+    # Diffuse (albedo)
+    bake_diffuse: BoolProperty(name="Diffuse", default=False)
+    suffix_diffuse: StringProperty(name="Diffuse Suffix", default="_D")
+    samples_diffuse: IntProperty(name="Diffuse Samples", default=64, min=1)
+
+    # AO
+    bake_ao: BoolProperty(name="Ambient Occlusion", default=False)
+    suffix_ao: StringProperty(name="AO Suffix", default="_AO")
+    samples_ao: IntProperty(name="AO Samples", default=64, min=1)
+
+    # Roughness
+    bake_roughness: BoolProperty(name="Roughness", default=False)
+    suffix_roughness: StringProperty(name="Roughness Suffix", default="_R")
+    samples_roughness: IntProperty(name="Roughness Samples", default=64, min=1)
+
+    # Emission
+    bake_emit: BoolProperty(name="Emission", default=False)
+    suffix_emit: StringProperty(name="Emission Suffix", default="_E")
+    samples_emit: IntProperty(name="Emission Samples", default=32, min=1)
+
+    # Metallic (via EMIT trick)
+    bake_metallic: BoolProperty(
+        name="Metallic",
+        description="Bake metallic channel via emission trick",
+        default=False,
+    )
+    suffix_metallic: StringProperty(name="Metallic Suffix", default="_M")
+    samples_metallic: IntProperty(name="Metallic Samples", default=16, min=1)
+
+    # Position
+    bake_position: BoolProperty(
+        name="Position",
+        description="Bake world-space position map",
+        default=False,
+    )
+    suffix_position: StringProperty(name="Position Suffix", default="_POS")
+    samples_position: IntProperty(name="Position Samples", default=16, min=1)
+
+
+# ------------------------------------------------------------------------
+# Operator
+# ------------------------------------------------------------------------
+
+
+class EASYBAKE_OT_Bake(Operator):
+    """Bake all enabled passes for the selected low/high objects"""
+
+    bl_idname = "easybake.bake"
+    bl_label = "Bake"
+    bl_options = {"UNDO"}
+
+    def _validate(self, settings: EasyBakeSettings):
+        if settings.low_obj is None:
+            self.report({"WARNING"}, "Assign a Lowpoly object.")
+            return False
+
+        if settings.use_selected_to_active and settings.high_obj is None:
+            self.report(
+                {"WARNING"},
+                "Selected to Active is enabled but no Highpoly object is set.",
+            )
+            return False
+
+        if not _ensure_directory(settings.folder):
+            self.report({"WARNING"}, "Invalid or unwritable output folder.")
+            return False
+
+        if settings.width <= 0 or settings.height <= 0:
+            self.report({"WARNING"}, "Width and Height must be > 0.")
+            return False
+
+        if not any(
+            [
+                settings.bake_normal,
+                settings.bake_diffuse,
+                settings.bake_ao,
+                settings.bake_roughness,
+                settings.bake_emit,
+                settings.bake_metallic,
+                settings.bake_position,
+            ]
+        ):
+            self.report({"WARNING"}, "No bake passes enabled.")
+            return False
+
+        return True
+
+    def execute(self, context):
+        scene = context.scene
+        settings: EasyBakeSettings = scene.easybake
+
+        if not self._validate(settings):
+            return {"CANCELLED"}
+
+        low = settings.low_obj
+        high = settings.high_obj if settings.use_selected_to_active else None
+
+        # Store original renderer
+        orig_engine = scene.render.engine
+        scene.render.engine = "CYCLES"
+
+        # Create bake image and nodes
+        bake_image = _create_bake_image("EasyBakeTemp", settings.width, settings.height)
+        mat_nodes = _add_bake_nodes(low, bake_image)
+
+        try:
+            # Normal
+            if settings.bake_normal:
+                _bake_pass(
+                    "NORMAL",
+                    settings.samples_normal,
+                    settings,
+                    low,
+                    high,
+                    bake_image,
+                    settings.suffix_normal,
+                )
+
+            # Diffuse (color only)
+            if settings.bake_diffuse:
+                # Configure diffuse filter: color only
+                scene.render.bake.use_pass_direct = False
+                scene.render.bake.use_pass_indirect = False
+                scene.render.bake.use_pass_color = True
+                _bake_pass(
+                    "DIFFUSE",
+                    settings.samples_diffuse,
+                    settings,
+                    low,
+                    high,
+                    bake_image,
+                    settings.suffix_diffuse,
+                )
+
+            # AO
+            if settings.bake_ao:
+                _bake_pass(
+                    "AO",
+                    settings.samples_ao,
+                    settings,
+                    low,
+                    high,
+                    bake_image,
+                    settings.suffix_ao,
+                )
+
+            # Roughness
+            if settings.bake_roughness:
+                _bake_pass(
+                    "ROUGHNESS",
+                    settings.samples_roughness,
+                    settings,
+                    low,
+                    high,
+                    bake_image,
+                    settings.suffix_roughness,
+                )
+
+            # Emission
+            if settings.bake_emit:
+                _bake_pass(
+                    "EMIT",
+                    settings.samples_emit,
+                    settings,
+                    low,
+                    high,
+                    bake_image,
+                    settings.suffix_emit,
+                )
+
+            # Metallic via emission trick
+            if settings.bake_metallic:
+                _bake_metallic(settings, low, high, bake_image)
+
+            # Position
+            if settings.bake_position:
+                _bake_pass(
+                    "POSITION",
+                    settings.samples_position,
+                    settings,
+                    low,
+                    high,
+                    bake_image,
+                    settings.suffix_position,
+                )
+
+        finally:
+            # Cleanup
+            _remove_bake_nodes(mat_nodes)
+
+            # Remove temporary image from data
+            if bake_image and bake_image.users == 0:
+                bpy.data.images.remove(bake_image, do_unlink=True)
+
+            # Restore renderer
+            scene.render.engine = orig_engine
+
+        self.report({"INFO"}, "EasyBake finished.")
+        return {"FINISHED"}
+
+
+# ------------------------------------------------------------------------
+# UI
+# ------------------------------------------------------------------------
+
+
+class EASYBAKE_PT_Panel(Panel):
     bl_label = "EasyBake"
-    bl_space_type = 'VIEW_3D'
+    bl_idname = "EASYBAKE_PT_panel"
+    bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
     bl_category = "EasyBake"
 
-
-    def draw_header(self, _):
-        layout = self.layout
-        layout.label(text="", icon='SCENE')
-
     def draw(self, context):
         layout = self.layout
+        scene = context.scene
+        settings: EasyBakeSettings = scene.easybake
 
+        # Objects
         box = layout.box()
         col = box.column(align=True)
+        col.label(text="Objects")
+        col.prop(settings, "low_obj")
+        col.prop(settings, "high_obj")
+        col.prop(settings, "use_selected_to_active")
 
-        row = col.row(align = True)
-        row.prop(context.scene, "lowpolyGroup", text="", icon="GROUP")
-        if context.scene.lowpolyGroup is True:
-            row.prop_search(context.scene, "lowpoly", bpy.data, "collections", text="", icon="MESH_ICOSPHERE")
-        if context.scene.lowpolyGroup is False:
-            row.prop_search(context.scene, "lowpoly", context.scene, "objects", text="", icon="MESH_ICOSPHERE")
-
-            
-        
-        
-
-        if context.scene.lowpolyActive is True:
-            hideicon = "HIDE_OFF"
-        if context.scene.lowpolyActive is False:
-            hideicon = "HIDE_ON"
-        op = row.operator("brm.bakeuihide", text="", icon=hideicon)
-        op.targetmesh = "lowpoly"
-        
-        row = col.row(align = True)
-
-        row.prop(context.scene, "hipolyGroup", text="", icon="GROUP")
-        if context.scene.hipolyGroup is True:
-            row.prop_search(context.scene, "hipoly", bpy.data, "collections", text="", icon="MESH_UVSPHERE")
-        if context.scene.hipolyGroup is False:
-            row.prop_search(context.scene, "hipoly", context.scene, "objects", text="", icon="MESH_UVSPHERE")
-
-        row.enabled = not context.scene.UseLowOnly
-        
-        
-
-        if context.scene.hipolyActive is True:
-            hideicon = "HIDE_OFF"
-        if context.scene.hipolyActive is False:
-            hideicon = "HIDE_ON"
-        op = row.operator("brm.bakeuihide", text="", icon=hideicon)
-        op.targetmesh = "hipoly"
-
-        
-
-        col = box.column(align=True)
-        row = col.row(align = True)
-        row.operator("brm.bakeuitoggle", text="Toggle hi/low", icon="FILE_REFRESH")
-        #row.prop(context.scene, "UseBlenderGame", icon="MESH_UVSPHERE", text="")
-
-        col = layout.column(align=True)
-
+        # Cage
         col.separator()
-        row = col.row(align = True)
-        row.prop(context.scene.render.bake, "cage_extrusion", text="Ray Distance")
-        #row.prop(context.scene, "cageEnabled", icon="OBJECT_DATAMODE", text="")
-        row = col.row(align = True)
-        #row.enabled = context.scene.cageEnabled
-        
-        #if context.scene.cageEnabled:
-        #    op = row.prop_search(context.scene, "cage", bpy.data, "objects", text="", icon="MESH_UVSPHERE")
-        #op.enabled = context.scene.cageEnabled
-        
-        col.separator()
+        col.prop(settings, "use_cage")
+        row = col.row()
+        row.enabled = settings.use_cage
+        row.prop(settings, "cage_obj")
+        row = col.row()
+        row.enabled = not settings.use_cage
+        row.prop(settings, "cage_extrusion")
 
+        # Output
         box = layout.box()
         col = box.column(align=True)
+        col.label(text="Output")
+        col.prop(settings, "folder")
+        col.prop(settings, "prefix")
+        row = col.row(align=True)
+        row.prop(settings, "width")
+        row.prop(settings, "height")
+        col.prop(settings, "margin")
 
-        row = col.row(align = True)
-        row.label(text="Width:")
-        row.operator("brm.bakeuiincrement", text="", icon="REMOVE").target = "width/2"
-        row.prop(context.scene, "bakeWidth", text="")
-        row.operator("brm.bakeuiincrement", text="", icon="ADD").target = "width*2"
-        
-        row = col.row(align = True)
-        row.label(text="Height:")
-        row.operator("brm.bakeuiincrement", text="", icon="REMOVE").target = "height/2"
-        row.prop(context.scene, "bakeHeight", text="")
-        row.operator("brm.bakeuiincrement", text="", icon="ADD").target = "height*2"
-        row = col.row(align = True)
-        row.label(text="Padding:")
-        row.prop(context.scene.render.bake, "margin", text="")
-        
-        
-
-        col = layout.column(align=True)
-        col.separator()
-        col.prop(context.scene, 'bakeFolder', text="")
-        row = col.row(align = True)
-        row.label(text="Filename:")
-        row.prop(context.scene, "bakePrefix", text="")
-        
-        col.separator()
-
+        # Passes
         box = layout.box()
         col = box.column(align=True)
-        
-        row = col.row(align = True)
-        #row.enabled = not context.scene.UseLowOnly
-        
-        if not context.scene.bakeNormal:
-            row.prop(context.scene, "bakeNormal", icon="SHADING_RENDERED", text="Tangent Normal")
-        if context.scene.bakeNormal:
-            row.prop(context.scene, "bakeNormal", icon="SHADING_RENDERED", text=" ")
-            row.prop(context.scene, "affixNormal", text="")
-            row.prop(context.scene, "samplesNormal", text="")
-
-        row = col.row(align = True)
-        #row.enabled = not context.scene.UseLowOnly
-        if not context.scene.bakeObject:
-            row.prop(context.scene, "bakeObject", icon="SHADING_RENDERED", text="Object Normal")
-        if context.scene.bakeObject:
-            row.prop(context.scene, "bakeObject", icon="SHADING_RENDERED", text=" ")
-            row.prop(context.scene, "affixObject", text="")
-            row.prop(context.scene, "samplesObject", text="")
-            
-        row = col.row(align = True)
-        if not context.scene.bakeAO:
-            row.prop(context.scene, "bakeAO", icon="SHADING_SOLID", text="Occlusion")
-        if context.scene.bakeAO:
-            row.prop(context.scene, "bakeAO", icon="SHADING_SOLID", text=" ")
-            row.prop(context.scene, "affixAO", text="")
-            row.prop(context.scene, "samplesAO", text="")
-        
-        row = col.row(align = True)
-        #row.enabled = not context.scene.UseLowOnly
-        if not context.scene.bakeColor:
-            row.prop(context.scene, "bakeColor", icon="SHADING_TEXTURE", text="Color")
-        if context.scene.bakeColor:
-            row.prop(context.scene, "bakeColor", icon="SHADING_TEXTURE", text=" ")
-            row.prop(context.scene, "affixColor", text="")
-            row.prop(context.scene, "samplesColor", text="")
-
-        row = col.row(align = True)
-        #row.enabled = not context.scene.UseLowOnly
-        if not context.scene.bakeRoughness:
-            row.prop(context.scene, "bakeRoughness", icon="SHADING_TEXTURE", text="Roughness")
-        if context.scene.bakeRoughness:
-            row.prop(context.scene, "bakeRoughness", icon="SHADING_TEXTURE", text=" ")
-            row.prop(context.scene, "affixRoughness", text="")
-            row.prop(context.scene, "samplesRoughness", text="")
-            
-        row = col.row(align = True)
-        #row.enabled = not context.scene.UseLowOnly
-        if not context.scene.bakeEmission:
-            row.prop(context.scene, "bakeEmission", icon="SHADING_TEXTURE", text="Emission")
-        if context.scene.bakeEmission:
-            row.prop(context.scene, "bakeEmission", icon="SHADING_TEXTURE", text=" ")
-            row.prop(context.scene, "affixEmission", text="")
-            row.prop(context.scene, "samplesEmission", text="")
-            row.prop(context.scene, "bakeEmissionLinear", icon="NODE_TEXTURE", text="")
-
-        row = col.row(align = True)
-        if not context.scene.bakeUV:
-            row.prop(context.scene, "bakeUV", icon="SHADING_WIRE", text="UV Snapshot")
-        if context.scene.bakeUV:
-            row.prop(context.scene, "bakeUV", icon="SHADING_WIRE", text=" ")
-            row.prop(context.scene, "affixUV", text="")
-            row.prop(context.scene, "bakeUV", icon="BLANK1", text=" ")
-            
-        
-        col = layout.column(align=True)
-        col.separator()
-        row = col.row(align = True)
-        op = row.operator("brm.bake", text="BAKE", icon="RENDER_RESULT")
-        row.prop(context.scene, "UseLowOnly", icon="MESH_ICOSPHERE", text="")
-        
-
-
-
-
-
-
-
-
-
-
-
-class EasyBakeUIToggle(bpy.types.Operator):
-    """toggle lowpoly/hipoly"""
-    bl_idname = "brm.bakeuitoggle"
-    bl_label = "Toggle"
-    bl_options = {"UNDO"}
-
-    def execute(self, context):
-
-        if bpy.context.object.mode == 'EDIT':
-            bpy.ops.object.mode_set(mode='OBJECT')
-
-        #test lowpoly/hipoly exists
-
-        if context.scene.lowpoly is None and not context.scene.lowpoly in bpy.data.collections:
-            self.report({'WARNING'}, "Select a valid lowpoly object or group!")
-            return {'FINISHED'}
-        if context.scene.hipoly is None and not context.scene.hipoly in bpy.data.collections:
-            self.report({'WARNING'}, "Select a valid hipoly object or group!")
-            return {'FINISHED'}
-
-        if context.scene.lowpolyActive is True:
-            context.scene.lowpolyActive = False
-            hide(context.scene.lowpoly)
-            context.scene.hipolyActive = True
-            unhide(context.scene.hipoly)
-        else:
-            context.scene.lowpolyActive = True
-            unhide(context.scene.lowpoly)
-            context.scene.hipolyActive = False
-            hide(context.scene.hipoly)
-
-        return {'FINISHED'}
-
-
-
-
-
-
-
-class EasyBakeUIIncrement(bpy.types.Operator):
-    """multiply/divide value"""
-    bl_idname = "brm.bakeuiincrement"
-    bl_label = "increment"
-
-    target : bpy.props.StringProperty()
-
-    def execute(self, context):
-        if self.target == "width/2" and context.scene.bakeWidth > 4:
-            context.scene.bakeWidth = context.scene.bakeWidth // 2
-        if self.target == "width*2":
-            context.scene.bakeWidth = context.scene.bakeWidth * 2
-        if self.target == "height/2" and context.scene.bakeHeight > 4:
-            context.scene.bakeHeight = context.scene.bakeHeight // 2
-        if self.target == "height*2":
-            context.scene.bakeHeight = context.scene.bakeHeight * 2
-        return {'FINISHED'}
-
-
-
-
-
-
-
-
-
-
-
-
-class EasyBakeUIHide(bpy.types.Operator):
-    """hide object"""
-    bl_idname = "brm.bakeuihide"
-    bl_label = "hide"
-    bl_options = {"UNDO"}
-
-    targetmesh : bpy.props.StringProperty()
-
-    def execute(self, context):
-
-
-        #test if collection:
-        if context.scene.hipoly.bl_rna.name == "Collection":
-            print("i am a collection!")
-
-        if context.scene.hipoly.bl_rna.name == "Object":
-            print("i am an object!")
-        #print(context.scene.hipoly)
-        #print(context.scene.lowpoly)
-
-        #test lowpoly/hipoly exists
-        if bpy.context.object.mode == 'EDIT':
-            bpy.ops.object.mode_set(mode='OBJECT')
-        
-
-        if self.targetmesh == "lowpoly":
-
-            if context.scene.lowpoly is None and not context.scene.lowpoly in bpy.data.collections:
-                self.report({'WARNING'}, "Select a valid lowpoly object or collection!")
-                return {'FINISHED'}
-
-            else:
-                if context.scene.lowpolyActive is True:
-                    context.scene.lowpolyActive = False
-                    hide(context.scene.lowpoly)
-                else:
-                    context.scene.lowpolyActive = True
-                    unhide(context.scene.lowpoly)
-
-        if self.targetmesh == "hipoly":
-            
-            if context.scene.hipoly is None and not context.scene.hipoly in bpy.data.collections:
-                self.report({'WARNING'}, "Select a valid hipoly object or collection!")
-                return {'FINISHED'}
-
-            else:
-                if context.scene.hipolyActive is True:
-                    context.scene.hipolyActive = False
-                    hide(context.scene.hipoly)
-                else:
-                    context.scene.hipolyActive = True
-                    unhide(context.scene.hipoly)
-
-        return {'FINISHED'}
-
-
-
-
-
-
-
-
-
-
-
-
-
-class EasyBake(bpy.types.Operator):
-    """Bake and save textures"""
-    bl_idname = "brm.bake"
-    bl_label = "set normal"
-    bl_options = {"UNDO"}
-    
-
-    def execute(self, context):  
-        
-        #test if everything is set up OK first:
-        #test folder
-        hasfolder = os.access(context.scene.bakeFolder, os.W_OK)
-        if hasfolder is False:
-            self.report({'WARNING'}, "Select a valid export folder!")
-            return {'FINISHED'}
-
-        
-        #test lowpoly/hipoly/cage exists
-        
-        if context.scene.lowpoly is None and not context.scene.lowpoly in bpy.data.collections:
-            self.report({'WARNING'}, "Select a valid lowpoly object or collection!")
-            return {'FINISHED'}
-            
-        if context.scene.hipoly is None and not context.scene.hipoly in bpy.data.collections and not context.scene.UseLowOnly:
-            self.report({'WARNING'}, "Select a valid hipoly object or collection!")
-            return {'FINISHED'}
-            
-        #if bpy.data.objects.get(context.scene.cage) is None and context.scene.cageEnabled:
-        #    self.report({'WARNING'}, "Select a valid cage object!")
-        #   return {'FINISHED'}
-
-        
-        #test if lowpoly, highpoly and cage objects are actually models
-        lowpolymeshes = 0
-
-        if context.scene.lowpolyGroup == True:
-            for o in bpy.context.scene.lowpoly.all_objects:
-                if o.type == 'MESH':
-                    lowpolymeshes+=1
-        else:
-            if context.scene.lowpoly.type == 'MESH':
-                lowpolymeshes = 1
-        if lowpolymeshes == 0:
-            self.report({'WARNING'}, "lowpoly needs to have a mesh!")
-            return {'FINISHED'}   
-        
-        
-        
-        if not context.scene.UseLowOnly:
-            hipolymeshes = 0
-            if context.scene.hipolyGroup == True:
-                for o in bpy.context.scene.hipoly.all_objects:
-                    if o.type == 'MESH':
-                        hipolymeshes+=1
-            else:
-                if context.scene.hipoly.type == 'MESH':
-                    hipolymeshes = 1
-            if hipolymeshes == 0:
-                self.report({'WARNING'}, "hipoly needs to have a mesh!")
-                return {'FINISHED'}
-        
-        if context.scene.cageEnabled and bpy.data.objects[context.scene.cage].type != 'MESH':
-            self.report({'WARNING'}, "cage needs to be a mesh!")
-            return {'FINISHED'}
-
-        
-        #setup
-
-    #HOTFIX get out of local view 
-        if context.space_data.local_view:
-            bpy.ops.view3d.localview()
-
-    #1 unhide everything to be baked
-        if not context.scene.UseLowOnly:
-            unhide(context.scene.hipoly)
-        unhide(context.scene.lowpoly)
-        bpy.ops.object.hide_view_clear() #temporary until I figure out how hiding is actually handled
-        
-        
-        
-    #2 make sure we are in object mode and nothing is selected
-        if bpy.context.object.mode == 'EDIT':
-            bpy.ops.object.mode_set(mode='OBJECT')
-        bpy.ops.object.select_all(action='DESELECT')
-        
-        
-
-    #3 setup lowpoly for baking
-        lowpolyobject = "null"
-        orig_lowpoly = None
-        
-        #print("still working")
-        #return {'FINISHED'} 
-        
-        #if collection, create temporary lowpoly object
-        if context.scene.lowpolyGroup == True:
-
-            #print("still working")
-            #return {'FINISHED'} 
-            context.scene.lowpoly.hide_render = False
-
-            #collections crash fix
-            low_objects_names = [obj.name for obj in bpy.context.scene.lowpoly.all_objects]
-            for o in low_objects_names:
-    
-            #for o in bpy.context.scene.lowpoly.all_objects:
-        #if context.scene.lowpoly is None:   
-        #    context.scene.lowpoly.hide_render = False
-        #    for o in context.scene.lowpoly.objects:
-        
- 
-                if bpy.data.objects[o].type == 'MESH':
-                    #print("its a mesh")
-                    #return {'FINISHED'}  
-
-                    bpy.data.objects[o].hide_viewport = False    
-                    
-                    bpy.data.objects[o].select_set(state=True)
-                    
-                    context.view_layer.objects.active = bpy.data.objects[o]
-                    
-                    bpy.data.objects[o].hide_render = True
-                    
-            #print(bpy.context.scene.lowpoly.all_objects)
-            #print("still working")
-
-            #return {'FINISHED'}       
-            
-            #duplicate selected and combine into new object
-            bpy.ops.object.duplicate()
-            bpy.ops.object.join()
-            bpy.ops.object.transform_apply(location=False, rotation=True, scale=True)
-            lowpolyobject = bpy.context.selected_objects[0].name
-            bpy.data.objects[lowpolyobject].hide_render = False
-        else:
-            bpy.ops.object.select_all(action='DESELECT')
-            
-            #context.scene.lowpoly.select_set(state=True)
-            context.scene.lowpoly.hide_viewport = False
-            context.scene.lowpoly.hide_render = False
-            context.scene.lowpoly.select_set(state=True)
-            
-            orig_lowpoly = context.scene.lowpoly
-            lowpolyobject = context.scene.lowpoly
-            
-        #print("still working")
-        #return {'FINISHED'} 
-            
-    # if bake to self, create a temporary lowpoly duplicate to bake self to:
-        if context.scene.UseLowOnly:
-            bpy.ops.object.duplicate()
-            bpy.context.active_object.name = "temp_hipoly"
-            context.scene.hipoly = bpy.context.active_object
-            #return {'FINISHED'}
-
-    # test if cage has same tri count:
-        if context.scene.cageEnabled:
-            vcount_low = len(bpy.data.objects[lowpolyobject].data.vertices)
-            vcount_cage = len(bpy.data.objects[context.scene.cage].data.vertices)
-            if vcount_low != vcount_cage:
-                if context.scene.lowpolyGroup:
-                    bpy.ops.object.select_all(action='DESELECT')
-                    bpy.data.objects[lowpolyobject].select_set(state=True)
-                    bpy.ops.object.delete(use_global=False)
-                self.report({'WARNING'}, "cage and low poly vertex count don't match!")
-                return {'FINISHED'}
-
-    #4 test if lowpoly has a material and UV
-        #if len(context.scene.lowpoly.data.materials) == 0:
-        #    if context.scene.lowpolyGroup:
-        #        bpy.ops.object.select_all(action='DESELECT')
-        #        bpy.data.objects[lowpolyobject].select_set(state=True)
-        #        bpy.ops.object.delete(use_global=False)
-        #    self.report({'WARNING'}, "Material required on low poly mesh!")
-        #    return {'FINISHED'}
-
-        #if len(context.scene.lowpoly.data.uv_layers) == 0:
-        #    if context.scene.lowpolyGroup:
-        #        bpy.ops.object.select_all(action='DESELECT')
-        #        bpy.data.objects[lowpolyobject].select_set(state=True)
-        #        bpy.ops.object.delete(use_global=False)
-        #    self.report({'WARNING'}, "low poly mesh has no UV!")
-        #    return {'FINISHED'}
-
-    #5 remember render engine and switch to CYCLES for baking
-        orig_renderer = bpy.data.scenes[bpy.context.scene.name].render.engine
-        bpy.data.scenes[bpy.context.scene.name].render.engine = "CYCLES"
-
-    #6 create temporary bake image and material
-        bakeimage = bpy.data.images.new("BakeImage", width=context.scene.bakeWidth, height=context.scene.bakeHeight)
-        bakemat = bpy.data.materials.new(name="bakemat")
-        bakemat.use_nodes = True
-        
-    #7 select hipoly target
-        #if not context.scene.UseLowOnly:
-        #select hipoly object or collection:
-        if context.scene.hipoly.bl_rna.name == "Collection":
-            context.scene.hipoly.hide_render = False
-            for o in bpy.context.scene.hipoly.all_objects:
-                if o.type == 'MESH':
-                    o.hide_viewport = False
-                    o.hide_render = False
-                    o.select_set(state=True)
-        else:
-            context.scene.hipoly.hide_viewport = False
-            context.scene.hipoly.hide_render = False
-
-            context.scene.hipoly.select_set(state=True)
-
-    #8 select lowpoly target
-        print("whats happening here?")
-        print(context.scene.lowpoly)
-        print(lowpolyobject)
-        #bpy.context.view_layer.objects.active = bpy.data.objects[lowpolyobject]
-        #print(bpy.data.objects[lowpolyobject])
-        if context.scene.lowpolyGroup == True:
-            bpy.context.view_layer.objects.active = bpy.data.objects[lowpolyobject]
-        else:
-            bpy.context.view_layer.objects.active = lowpolyobject
-
-    #9 select lowpoly material and create temporary render target
-        orig_mat = bpy.context.active_object.data.materials[0]
-        bpy.context.active_object.data.materials[0] = bakemat
-        node_tree = bakemat.node_tree
-        node = node_tree.nodes.new("ShaderNodeTexImage")
-        node.select = True
-        node_tree.nodes.active = node
-        node.image = bakeimage
-
-    #10 check if theres a cage to be used
-        if context.scene.cageEnabled:
-            bpy.context.scene.render.bake.use_cage = True
-            bpy.context.scene.render.bake.cage_object = bpy.data.objects[context.scene.cage]
-        else:
-            bpy.context.scene.render.bake.use_cage = False
-
-
-
-
-
-
-
-
-    #11 bake all maps!
-        if context.scene.bakeNormal:
-
-            bpy.context.scene.cycles.samples = context.scene.samplesNormal
-            bpy.ops.object.bake(type='NORMAL', use_clear=True, use_selected_to_active=True, normal_space='TANGENT')
-            bakeimage.filepath_raw = context.scene.bakeFolder+context.scene.bakePrefix+context.scene.affixNormal+".tga"
-            bakeimage.file_format = 'TARGA'
-            bakeimage.save()
-        
-        if context.scene.bakeObject:
-
-            bpy.context.scene.cycles.samples = context.scene.samplesObject
-            bpy.ops.object.bake(type='NORMAL', use_clear=True, use_selected_to_active=True, normal_space='OBJECT')
-            bakeimage.filepath_raw = context.scene.bakeFolder+context.scene.bakePrefix+context.scene.affixObject+".tga"
-            bakeimage.file_format = 'TARGA'
-            bakeimage.save()
-
-        if context.scene.bakeAO:
-
-            bpy.context.scene.cycles.samples = context.scene.samplesAO
-            bpy.ops.object.bake(type='AO', use_clear=True, use_selected_to_active=True)
-            bakeimage.filepath_raw = context.scene.bakeFolder+context.scene.bakePrefix+context.scene.affixAO+".tga"
-            bakeimage.file_format = 'TARGA'
-            bakeimage.save()
-
-        if context.scene.bakeColor:
-
-            bpy.context.scene.cycles.samples = context.scene.samplesColor
-            bpy.context.scene.render.bake.use_pass_direct = False
-            bpy.context.scene.render.bake.use_pass_indirect = False
-            bpy.context.scene.render.bake.use_pass_color = True
-            bpy.ops.object.bake(type='DIFFUSE', use_clear=True, use_selected_to_active=True)
-            bakeimage.filepath_raw = context.scene.bakeFolder+context.scene.bakePrefix+context.scene.affixColor+".tga"
-            bakeimage.file_format = 'TARGA'
-            bakeimage.save()
-        
-        if context.scene.bakeRoughness:
-
-            bpy.context.scene.cycles.samples = context.scene.samplesRoughness
-            bpy.ops.object.bake(type='ROUGHNESS', use_clear=True, use_selected_to_active=True)
-            bakeimage.filepath_raw = context.scene.bakeFolder+context.scene.bakePrefix+context.scene.affixRoughness+".tga"
-            bakeimage.file_format = 'TARGA'
-            bakeimage.save()
-            
-        if context.scene.bakeEmission:
-
-            bpy.context.scene.cycles.samples = context.scene.samplesEmission
-            
-            print("colorspace")
-            print(bakeimage.colorspace_settings.name)
-            
-            if context.scene.bakeEmissionLinear:
-                bakeimage.colorspace_settings.name="Linear"
-            
-            bpy.ops.object.bake(type='EMIT', use_clear=True, use_selected_to_active=True)
-            bakeimage.filepath_raw = context.scene.bakeFolder+context.scene.bakePrefix+context.scene.affixEmission+".tga"
-            bakeimage.file_format = 'TARGA'
-            bakeimage.save()
-
-        #UV SNAPSHOT
-        if context.scene.bakeUV:
-            bpy.ops.object.editmode_toggle()
-            bpy.ops.mesh.select_all(action='SELECT')
-            bpy.ops.object.editmode_toggle()
-            original_type = bpy.context.area.type
-            bpy.context.area.type = "IMAGE_EDITOR"
-            uvfilepath = context.scene.bakeFolder+context.scene.bakePrefix+context.scene.affixUV+".png"
-            bpy.ops.uv.export_layout(filepath=uvfilepath, size=(context.scene.bakeWidth, context.scene.bakeHeight))
-            bpy.context.area.type = original_type
-
-
-
-        #cleanup temporary objects and materials
-        bpy.ops.object.select_all(action='DESELECT')
-        if not context.scene.lowpolyGroup:
-            orig_lowpoly.select_set(state=True)
-        bpy.data.images.remove(bakeimage)
-        bakemat.node_tree.nodes.remove(node)
-        bpy.data.materials.remove(bakemat)
-        bpy.context.active_object.data.materials[0] = orig_mat
-        bpy.data.scenes[bpy.context.scene.name].render.engine = orig_renderer
-
-        if context.scene.lowpolyGroup:
-            bpy.ops.object.select_all(action='DESELECT')
-            bpy.data.objects[lowpolyobject].select_set(state=True)
-            bpy.ops.object.delete(use_global=False)
-            
-        if context.scene.UseLowOnly:
-            #bpy.ops.object.select_all(action='DESELECT')
-            context.scene.hipoly.select_set(state=True)
-            #return {'FINISHED'}
-            bpy.ops.object.delete(use_global=False)
-            #return {'FINISHED'}
-
-        #reload all textures
-        for image in bpy.data.images:
-            image.reload()
-             
-
-        #rehide back to original state 
-        if context.scene.lowpolyActive is True:
-            if context.scene.lowpoly is None:
-                for o in context.scene.lowpoly.objects:
-                    o.hide_viewport = False
-                    context.view_layer.objects.active = o
-            else:
-                context.scene.lowpoly.hide_viewport = False
-                #context.view_layer.objects.active = context.scene.lowpoly
-
-
-        else:
-            if context.scene.lowpoly is None:
-                for o in context.scene.lowpoly.objects:
-                    o.hide_viewport = True
-            else:
-                context.scene.lowpoly.hide_viewport = True
-
-        if not context.scene.UseLowOnly:
-            if context.scene.hipolyActive is True:
-                if context.scene.hipoly is None:
-                    for o in context.scene.hipoly.objects:
-                        o.hide_viewport = False
-                        context.view_layer.objects.active = o
-                else:
-                    context.scene.hipoly.hide_viewport = False
-                    context.view_layer.objects.active =context.scene.hipoly
-            else:
-                if context.scene.hipoly is None:
-                    for o in context.scene.hipoly.objects:
-                        o.hide_viewport = True
-                else:
-                    context.scene.hipoly.hide_viewport = True
-
-        return {'FINISHED'}
-
-
-
-
-
-
-
-
+        col.label(text="Passes")
+
+        # Normal
+        row = col.row(align=True)
+        row.prop(settings, "bake_normal", text="Normal")
+        row.prop(settings, "suffix_normal", text="")
+        row.prop(settings, "samples_normal", text="S")
+
+        # Diffuse
+        row = col.row(align=True)
+        row.prop(settings, "bake_diffuse", text="Diffuse")
+        row.prop(settings, "suffix_diffuse", text="")
+        row.prop(settings, "samples_diffuse", text="S")
+
+        # AO
+        row = col.row(align=True)
+        row.prop(settings, "bake_ao", text="AO")
+        row.prop(settings, "suffix_ao", text="")
+        row.prop(settings, "samples_ao", text="S")
+
+        # Roughness
+        row = col.row(align=True)
+        row.prop(settings, "bake_roughness", text="Roughness")
+        row.prop(settings, "suffix_roughness", text="")
+        row.prop(settings, "samples_roughness", text="S")
+
+        # Emission
+        row = col.row(align=True)
+        row.prop(settings, "bake_emit", text="Emission")
+        row.prop(settings, "suffix_emit", text="")
+        row.prop(settings, "samples_emit", text="S")
+
+        # Metallic
+        row = col.row(align=True)
+        row.prop(settings, "bake_metallic", text="Metallic")
+        row.prop(settings, "suffix_metallic", text="")
+        row.prop(settings, "samples_metallic", text="S")
+
+        # Position
+        row = col.row(align=True)
+        row.prop(settings, "bake_position", text="Position")
+        row.prop(settings, "suffix_position", text="")
+        row.prop(settings, "samples_position", text="S")
+
+        # Bake button
+        layout.separator()
+        layout.operator("easybake.bake", icon="RENDER_STILL")
+
+
+# ------------------------------------------------------------------------
+# Registration
+# ------------------------------------------------------------------------
 
 classes = (
-        EasyBake,
-        EasyBakeUIHide,
-        EasyBakeUIPanel,
-        EasyBakeUIToggle,
-        EasyBakeUIIncrement,
-    )
+    EasyBakeSettings,
+    EASYBAKE_OT_Bake,
+    EASYBAKE_PT_Panel,
+)
+
 
 def register():
     for cls in classes:
         bpy.utils.register_class(cls)
-
-    bpy.types.Scene.lowpoly = bpy.props.PointerProperty (name = "lowpoly",  type=bpy.types.Object, description = "lowpoly object")
-    bpy.types.Scene.lowpolyActive = bpy.props.BoolProperty (name = "lowpolyActive", default = True, description = "lowpolyActive")
-    bpy.types.Scene.lowpolyGroup = bpy.props.BoolProperty (name = "lowpolyGroup",default = False,description = "enable lowpoly collection")
-    bpy.types.Scene.hipoly = bpy.props.PointerProperty (name = "hipoly",type=bpy.types.Object,description = "hipoly object or group")
-    bpy.types.Scene.hipolyActive = bpy.props.BoolProperty (name = "hipolyActive",default = True,description = "hipolyActive")
-    bpy.types.Scene.hipolyGroup = bpy.props.BoolProperty (name = "hipolyGroup",default = False,description = "enable hipoly collection")
-    bpy.types.Scene.cage = bpy.props.StringProperty (name = "cage",default = "cage",description = "cage object")
-    bpy.types.Scene.cageActive = bpy.props.BoolProperty (name = "cageActive",default = True,description = "cageActive")
-    bpy.types.Scene.cageEnabled = bpy.props.BoolProperty (name = "cageEnabled",default = False,description = "Enable cage object for baking")
-    
-    bpy.types.Scene.bakeNormal = bpy.props.BoolProperty (name = "bakeNormal",default = False,description = "Bake Tangent Space Normal Map")
-    bpy.types.Scene.bakeObject = bpy.props.BoolProperty (name = "bakeObject",default = False,description = "Bake Object Space Normal Map")
-    bpy.types.Scene.bakeAO = bpy.props.BoolProperty (name = "bakeAO",default = False,description = "Bake Ambient Occlusion Map")
-    bpy.types.Scene.bakeColor = bpy.props.BoolProperty (name = "bakeColor",default = False,description = "Bake Albedo Color Map")
-    bpy.types.Scene.bakeRoughness = bpy.props.BoolProperty (name = "bakeRoughness",default = False,description = "Bake Roughness Map")
-    bpy.types.Scene.bakeEmission = bpy.props.BoolProperty (name = "bakeEmission",default = False,description = "Bake Emission Map") 
-    bpy.types.Scene.bakeEmissionLinear = bpy.props.BoolProperty (name = "bakeEmissionLinear",default = False,description = "Use Linear") 
-    bpy.types.Scene.bakeUV = bpy.props.BoolProperty (name = "bakeUV",default = False,description = "Bake UV Wireframe Snapshot of Lowpoly Mesh")
-    
-    bpy.types.Scene.samplesNormal = bpy.props.IntProperty (name = "samplesNormal",default = 8,description = "Tangent Space Normal Map Sample Count")
-    bpy.types.Scene.samplesObject = bpy.props.IntProperty (name = "samplesObject",default = 8,description = "Object Space Normal Map Sample Count")
-    bpy.types.Scene.samplesAO = bpy.props.IntProperty (name = "samplesAO",default = 128,description = "Ambient Occlusion Map Sample Count")
-    bpy.types.Scene.samplesColor = bpy.props.IntProperty (name = "samplesColor",default = 1,description = "Color Map Sample Count")
-    bpy.types.Scene.samplesEmission = bpy.props.IntProperty (name = "samplesEmission",default = 1,description = "Emission Map Sample Count")
-    bpy.types.Scene.samplesRoughness = bpy.props.IntProperty (name = "samplesRoughness",default = 1,description = "Roughness Map Sample Count")
-    
-    bpy.types.Scene.bakeWidth = bpy.props.IntProperty (name = "bakeWidth",default = 512,description = "Export Texture Width")  
-    bpy.types.Scene.bakeHeight = bpy.props.IntProperty (name = "bakeHeight",default = 512,description = "Export Texture Height")
-    bpy.types.Scene.bakePrefix = bpy.props.StringProperty (name = "bakePrefix",default = "export",description = "export filename")
-    bpy.types.Scene.bakeFolder = bpy.props.StringProperty (name = "bakeFolder",default = "C:\\export\\",description = "destination folder",subtype = 'DIR_PATH')
-    bpy.types.Scene.UseLowOnly = bpy.props.BoolProperty (name = "UseLowOnly",default = False,description = "Only bake lowpoly on itself")
-    
-    bpy.types.Scene.affixNormal = bpy.props.StringProperty (name = "affixNormal",default = "_normal",description = "normal map affix")
-    bpy.types.Scene.affixObject = bpy.props.StringProperty (name = "affixObject",default = "_object",description = "object normal map affix")
-    bpy.types.Scene.affixAO = bpy.props.StringProperty (name = "affixAO",default = "_ao",description = "AO map affix")
-    bpy.types.Scene.affixColor = bpy.props.StringProperty (name = "affixColor",default = "_color",description = "color map affix")
-    bpy.types.Scene.affixRoughness = bpy.props.StringProperty (name = "affixRoughness",default = "_rough",description = "Roughness map affix")
-    bpy.types.Scene.affixEmission = bpy.props.StringProperty (name = "affixEmission",default = "_emit",description = "Emission map affix")
-    bpy.types.Scene.affixUV = bpy.props.StringProperty (name = "affixUV",default = "_uv",description = "UV map affix")
+    bpy.types.Scene.easybake = PointerProperty(type=EasyBakeSettings)
 
 
 def unregister():
+    del bpy.types.Scene.easybake
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
 
-    
+
 if __name__ == "__main__":
     register()
